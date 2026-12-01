@@ -128,12 +128,13 @@ def chat_json(
     choice = resp.choices[0]
     if getattr(choice, "finish_reason", None) == "length":
         # Cut off at max_tokens (usually a runaway thinking channel). Whatever sits in the
-        # reasoning channel is a draft, never the answer; callers treat "" as an abstention.
+        # reasoning channel is a draft, never the answer, so only the answer channel is
+        # returned: callers parse what is there or treat "" as an abstention.
         # Counts only: generated content must not reach logs.
         logger.warning("Generation by %s hit max_tokens=%s (completion tokens: %s); "
-                       "treated as no answer", model, max_tokens,
+                       "thinking-channel output discarded, answer may be incomplete", model, max_tokens,
                        getattr(getattr(resp, "usage", None), "completion_tokens", "unknown"))
-        return ""
+        return choice.message.content or ""
     msg = choice.message
     # Some thinking models (e.g. Qwen3 via LM Studio) emit the constrained JSON into the
     # reasoning channel and leave `content` empty; fall back to reasoning_content.
@@ -174,7 +175,7 @@ def _attach_words(out: list[dict], segs, flat) -> None:
                 return  # misaligned from here on; earlier segments keep their words
             if taken:
                 seg["words"] = taken
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return
 
 

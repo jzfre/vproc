@@ -316,7 +316,7 @@ install the Bash helper scripts.
 
 The source checkout stays at `/home/jzfre/Code/personal/vproc`. Active host
 configuration, installed systemd units, and the operations guide live at
-[`/home/jzfre/services/vproc`](/home/jzfre/services/vproc/README.md).
+`/home/jzfre/services/vproc` (see its `README.md` on that host).
 The checkout's `.env` is a compatibility link to that directory's private file;
 `deploy/systemd/` contains portable templates, while installed user units link
 to `/home/jzfre/services/vproc/systemd/`.

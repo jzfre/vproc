@@ -459,3 +459,18 @@ def test_large_flat_word_list_preserves_assignment_order():
     c._attach_words(segments, [SimpleNamespace(words=None) for _ in segments], words)
     assert [seg["words"][0]["start"] for seg in segments] == list(range(count))
     assert all(seg["words"][0]["word"] == seg["text"] for seg in segments)
+
+
+def test_chat_json_truncated_generation_keeps_answer_channel_content(monkeypatch):
+    # Whole-transcript analysis prints a partial answer rather than nothing; only the
+    # reasoning draft is discarded when max_tokens cuts the reply off.
+    message = SimpleNamespace(content='{"answer": "first decision', reasoning_content="draft")
+    monkeypatch.setattr(c, "_client", lambda base_url: _chat_client(message, "length"))
+    assert c.chat_json("u", "m", "sys", "usr", max_tokens=24) == '{"answer": "first decision'
+
+
+def test_attach_words_tolerates_null_segment_text():
+    # A null text is dropped later by the shared ASR validator; it must not crash here.
+    segments = [{"start": 0.0, "end": 1.0, "text": None}, {"start": 1.0, "end": 2.0, "text": "hello"}]
+    c._attach_words(segments, [SimpleNamespace(words=None) for _ in segments], [])
+    assert all("words" not in s for s in segments)

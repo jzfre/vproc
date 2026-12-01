@@ -3,8 +3,6 @@ from importlib import metadata
 from pathlib import Path
 import tomllib
 
-from openai import OpenAIError
-
 from vproc.config import load_config, load_dotenv
 from vproc.errors import IndexBusyError, IngestError
 from vproc.locking import IndexWriteLock
@@ -129,12 +127,17 @@ def _print_speaker_summary(rows: list[dict]) -> None:
 def main() -> None:
     try:
         _main(sys.argv[1:])
-    except OpenAIError as e:
-        print(f"error: model backend failed ({type(e).__name__}); check its service, configuration, "
-              "and credentials, or run 'vproc doctor --online'.", file=sys.stderr)
-        sys.exit(1)
     except (IndexBusyError, IngestError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        # Imported here so --help, --version and the offline doctor never load the client library.
+        from openai import OpenAIError
+
+        if not isinstance(e, OpenAIError):
+            raise
+        print(f"error: model backend failed ({type(e).__name__}); check its service, configuration, "
+              "and credentials, or run 'vproc doctor --online'.", file=sys.stderr)
         sys.exit(1)
 
 

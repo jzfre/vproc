@@ -1,6 +1,7 @@
 name: Checks
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -24,7 +25,7 @@ jobs:
       - run: uv run --no-sync ruff check vproc
       - run: uv build
       - name: Verify installed wheel with synthetic media
-        run: uv run --no-project --python 3.12 --refresh-package vproc --with ./dist/vproc-0.1.0-py3-none-any.whl python scripts/smoke_release.py
+        run: uv run --no-project --python 3.12 --refresh-package vproc --with "$(ls ./dist/vproc-*-py3-none-any.whl)" python scripts/smoke_release.py
       - name: Install optional browser test dependencies
         run: uv run --no-project --with playwright python -m playwright install --with-deps chromium
       - name: Exercise UI in real Chromium with synthetic media

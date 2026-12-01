@@ -168,19 +168,23 @@ def run_doctor(cfg: Config, *, env_file=_UNSET, online: bool = False, probes: di
     client.configure(cfg)
     probes = probes or _default_probes()
 
+    def same_server(a: str | None, b: str | None) -> bool:
+        # Config and the client treat a trailing slash as insignificant; so must the report.
+        return bool(a) and bool(b) and a.rstrip("/") == b.rstrip("/")
+
     def key_hint(base_url: str) -> str:
         names = [f"VPROC_{n}_API_KEY[_FILE]" for n, ep in (
             ("OCR", cfg.ocr), ("EMBED", cfg.embed), ("GROUNDING", cfg.grounding),
-            ("TRANSCRIBE", cfg.transcribe)) if ep.base_url == base_url]
+            ("TRANSCRIBE", cfg.transcribe)) if same_server(ep.base_url, base_url)]
         return " or ".join(names)
 
     seen: set[str] = set()
     for endpoint in (cfg.transcribe, cfg.ocr, cfg.embed, cfg.grounding):
-        if not endpoint.base_url or endpoint.base_url in seen:
+        if not endpoint.base_url or endpoint.base_url.rstrip("/") in seen:
             continue
-        seen.add(endpoint.base_url)
+        seen.add(endpoint.base_url.rstrip("/"))
         served = [ep.model for ep in (cfg.transcribe, cfg.ocr, cfg.embed, cfg.grounding)
-                  if ep.base_url == endpoint.base_url]
+                  if same_server(ep.base_url, endpoint.base_url)]
         name = f"server {_display_url(endpoint.base_url)}"
         try:
             listed = probes["models"](endpoint.base_url)
@@ -229,7 +233,9 @@ def run_doctor(cfg: Config, *, env_file=_UNSET, online: bool = False, probes: di
     elif cfg.diarize_model:
         try:
             probes["hub"](cfg)
-            report(True, "Hugging Face access", f"token accepted and {cfg.diarize_model} is accessible", "")
+            report(True, "Hugging Face access",
+                   (f"token accepted and {cfg.diarize_model} is accessible" if cfg.hf_token
+                    else f"{cfg.diarize_model} is accessible without a token"), "")
         except ImportError:
             print("INFO Hugging Face access: huggingface_hub is not installed; not checked")
         except Exception as exc:
