@@ -312,6 +312,27 @@ dependencies from package metadata; it does **not** use `uv.lock`. Use the
 source release when you want the locked dependency set. The wheel does not
 install the Bash helper scripts.
 
+## Rocinante deployment
+
+The source checkout stays at `/home/jzfre/Code/personal/vproc`. Active host
+configuration, installed systemd units, and the operations guide live at
+[`/home/jzfre/services/vproc`](/home/jzfre/services/vproc/README.md).
+The checkout's `.env` is a compatibility link to that directory's private file;
+`deploy/systemd/` contains portable templates, while installed user units link
+to `/home/jzfre/services/vproc/systemd/`.
+
+`vproc-models.service` and `vproc-web.service` are persistent, enabled user
+services with automatic restarts. User linger keeps them running after logout
+and starts them at boot. They retain this checkout as their working directory.
+Ingestion still runs only when explicitly requested.
+
+The active `vproc-rocinante.lance` index and `vproc_frames-rocinante` screenshots
+remain in the source checkout during this live migration. The running service
+holds the index open and stored records refer to absolute media/frame paths;
+move those only with all writers stopped and a plan to preserve those paths.
+Original recordings, historical libraries, and downloaded model caches were
+left in place as well.
+
 ## Configuration, storage, and moving a library
 
 `.env` is read from the **current working directory**, not from the installed

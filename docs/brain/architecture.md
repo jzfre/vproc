@@ -128,3 +128,14 @@ representative recording and configured model endpoints.
   It rejects editable installs and source-tree imports. It does not assess models.
 - Configuration files use UTF-8 with optional BOM. FFmpeg metadata paths require
   both option-value and filtergraph escaping, including Windows drive separators.
+
+## Rocinante deployment layout
+
+- Source and working directories stay at `/home/jzfre/Code/personal/vproc`;
+  `/home/jzfre/services/vproc` owns active `.env`, installed systemd units, and
+  the host operations guide. Source `.env` and installed user-unit paths link
+  there; tracked `deploy/systemd/` files remain portable templates.
+- Enabled `vproc-models` and `vproc-web` services use automatic restarts; user
+  linger supplies startup at boot and persistence after logout. Ingestion is
+  still explicit. The active LanceDB/frame directories remain in the checkout
+  to preserve open handles and indexed absolute paths during the live move.
