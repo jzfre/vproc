@@ -1,4 +1,5 @@
 import json
+import re
 
 from vproc.llm import client
 
@@ -10,6 +11,12 @@ SYSTEM = (
     'Respond as strict JSON: {"answered": bool, "claims": [{"text": str, "evidence_ids": [str]}]}'
 )
 
+# An answer is a handful of claims. Unbounded, a non-thinking model was seen answering correctly
+# and then appending claims about everything in the evidence until max_tokens: minutes of
+# generation ending in truncated JSON, i.e. an abstention. Constrained decoding enforces the
+# schema bound; generate() also slices, for backends that ignore it.
+MAX_CLAIMS = 6
+
 # Schema for constrained decoding (json_schema response_format). Structurally enforces the
 # {answered, claims:[{text, evidence_ids}]} shape the rest of the pipeline depends on.
 ANSWER_SCHEMA = {
@@ -18,6 +25,7 @@ ANSWER_SCHEMA = {
         "answered": {"type": "boolean"},
         "claims": {
             "type": "array",
+            "maxItems": MAX_CLAIMS,
             "items": {
                 "type": "object",
                 "properties": {
@@ -33,21 +41,32 @@ ANSWER_SCHEMA = {
 
 
 def _parse(raw: str) -> dict:
+    if not isinstance(raw, str):
+        return {}
     try:
         return json.loads(raw)
-    except Exception:
+    except (ValueError, RecursionError):
         pass
-    # Thinking models emit reasoning (often restating the schema, braces and all) around the
-    # JSON, so scan every '{' for the first object json can actually decode.
-    text = raw.replace("```json", "").replace("```", "")
+    # Some backends put tagged reasoning in content. Drafts inside those tags
+    # are never answers, including when generation stopped before the closing tag.
+    text = re.sub(r"<think>.*?(?:</think>|$)", "", raw, flags=re.S)
+    # Recover the last complete answer object from prose/fences. Skip decoded
+    # objects as a unit: braces in claim text or schema properties are not new
+    # top-level answers. A schema object before the final response must not mask it.
     dec = json.JSONDecoder()
+    answer = {}
     i = text.find("{")
     while i != -1:
         try:
-            return dec.raw_decode(text[i:])[0]
-        except Exception:
+            data, end = dec.raw_decode(text, i)
+        except (ValueError, RecursionError):
             i = text.find("{", i + 1)
-    return {"answered": False, "claims": []}
+            continue
+        if (isinstance(data, dict) and type(data.get("answered")) is bool
+                and isinstance(data.get("claims"), list)):
+            answer = data
+        i = text.find("{", end)
+    return answer
 
 
 def generate(cfg, question: str, evidence_block: str, chat=client.chat_json) -> dict:
@@ -65,4 +84,5 @@ def generate(cfg, question: str, evidence_block: str, chat=client.chat_json) -> 
         and isinstance(c.get("evidence_ids"), list)
         and c["evidence_ids"] and all(isinstance(e, str) for e in c["evidence_ids"])
     ]
+    claims = claims[:MAX_CLAIMS]
     return {"answered": bool(claims), "claims": claims}

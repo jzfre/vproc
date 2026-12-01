@@ -473,3 +473,144 @@ def test_status_checks_empty_and_legacy_index_without_model_calls(tmp_path, monk
     assert "re-ingest" in status.json()["detail"].lower()
     assert client.get("/healthz").json() == {"ok": True}
     assert client.get("/api/memories").status_code == 200
+
+
+def test_create_app_registers_endpoint_api_keys(monkeypatch):
+    import vproc.service as service
+
+    seen = []
+    monkeypatch.setattr(service.client, "configure", seen.append)
+    cfg = _cfg()
+    create_app(store=object(), scorer=lambda p, h: 1.0, cfg=cfg)
+    assert seen == [cfg]
+
+
+def test_unloadable_verifier_fails_ask_before_any_generation_and_recovers(monkeypatch):
+    # The gate model loads before the (minutes-long) generation: a broken verifier must cost
+    # seconds and say so, not a full generation per ask ending in a generic 500.
+    import vproc.answer.faithfulness as faithfulness
+
+    asked = []
+    healthy = []
+
+    class Verifier:
+        def __init__(self, model):
+            if not healthy:
+                raise OSError("401 for https://huggingface.co/... token=secret-token")
+
+        def score(self, premise, hypothesis):
+            return 0.9
+
+    def answer(store, cfg, question, scorer, where=None):
+        asked.append(question)
+        return Answer(answered=True, abstained=False, text=str(scorer("e", question)),
+                      claims=[], evidence=[])
+
+    monkeypatch.setattr(faithfulness, "HHEM", Verifier)
+    app = create_app(store=_UIStore([]), cfg=_cfg(), ask=answer)
+    with TestClient(app) as client:
+        assert client.get("/api/status").json()["verifier"] == "not_loaded"
+        failed = client.post("/ask", json={"question": "first"})
+        assert failed.status_code == 503
+        assert "verifier" in failed.json()["detail"].lower()
+        assert "secret-token" not in failed.text
+        assert asked == []
+        assert client.get("/api/status").json()["verifier"] == "failed"
+        healthy.append(True)  # e.g. the token was fixed: no restart needed
+        assert client.post("/ask", json={"question": "second"}).json()["text"] == "0.9"
+        assert client.get("/api/status").json()["verifier"] == "ready"
+
+
+def test_injected_scorer_reports_no_verifier_state():
+    client = TestClient(create_app(store=_UIStore([]), cfg=_cfg(), scorer=lambda p, h: 1.0))
+    assert "verifier" not in client.get("/api/status").json()
+
+
+def test_backend_failure_log_carries_the_http_status_but_never_the_body(caplog):
+    # "InternalServerError" alone could not tell a proxy 503 from a vLLM 500.
+    request = httpx.Request("POST", "http://backend/v1/chat/completions")
+
+    def failing(store, cfg, question, scorer, where=None):
+        raise APIStatusError("secret-token response body",
+                             response=httpx.Response(503, request=request), body=None)
+
+    client = TestClient(create_app(store=object(), scorer=lambda p, h: 1.0, cfg=_cfg(), ask=failing))
+    with caplog.at_level("WARNING"):
+        assert client.post("/ask", json={"question": "q"}).status_code == 503
+    assert "APIStatusError" in caplog.text and "503" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
+def test_frame_read_uses_same_valid_memory_names_as_ingest(tmp_path):
+    from vproc.paths import memory_directory
+
+    cfg = _cfg_with(_cfg(), frames_dir=str(tmp_path / "frames"))
+    folder = memory_directory(cfg.frames_dir, "default", "planning..draft")
+    folder.mkdir(parents=True)
+    (folder / "frame.png").write_bytes(b"png")
+    client = TestClient(create_app(store=_UIStore([]), scorer=lambda *_: 1, cfg=cfg))
+    assert client.get("/api/frames/planning..draft/frame.png").status_code == 200
+
+
+def test_frame_route_rejects_sidecars_and_symlinked_project(tmp_path):
+    cfg = _cfg_with(_cfg(), frames_dir=str(tmp_path / "frames"))
+    root = tmp_path / "frames"
+    root.mkdir()
+    outside = tmp_path / "outside" / "meeting"
+    outside.mkdir(parents=True)
+    (outside / "frame.png").write_bytes(b"outside")
+    (root / "default").symlink_to(outside.parent, target_is_directory=True)
+    client = TestClient(create_app(store=_UIStore([]), scorer=lambda *_: 1, cfg=cfg))
+    assert client.get("/api/frames/meeting/frame.png").status_code == 404
+    (root / "default").unlink()
+    folder = root / "default" / "meeting"
+    folder.mkdir(parents=True)
+    (folder / "speakers.json").write_text('{"private":"sidecar"}')
+    assert client.get("/api/frames/meeting/speakers.json").status_code == 404
+
+
+def test_model_requests_fail_fast_at_capacity_and_release_slots():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def answer(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "test never released model call"
+        raise RuntimeError("backend failed")
+
+    cfg = _cfg_with(_cfg(), max_concurrent_queries=1)
+    app = create_app(store=_UIStore([]), scorer=lambda *_: 1, cfg=cfg,
+                     ask=answer, search=lambda *a, **kw: [])
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(client.post, "/ask", json={"question": "slow"})
+        try:
+            assert entered.wait(5)
+            for path, body in [("/ask", {"question": "next"}), ("/search", {"query": "next"})]:
+                rejected = client.post(path, json=body)
+                assert rejected.status_code == 503
+                assert rejected.headers["retry-after"] == "1"
+            assert client.get("/healthz").json() == {"ok": True}
+            assert client.get("/api/memories").json() == []
+        finally:
+            release.set()
+        assert pending.result(timeout=5).status_code == 500
+        assert client.post("/search", json={"query": "now free"}).status_code == 200
+
+
+@pytest.mark.parametrize("route", ["/api/memories", "/api/memories/m/segments", "/api/media/m"])
+def test_metadata_backend_errors_are_sanitized(route, caplog):
+    class BrokenStore:
+        def all_rows(self):
+            raise RuntimeError("private transcript or credentials")
+
+        def memory_rows(self, *args):
+            return self.all_rows()
+
+    client = TestClient(create_app(store=BrokenStore(), scorer=lambda *_: 1, cfg=_cfg()),
+                        raise_server_exceptions=False)
+    response = client.get(route)
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Request failed. Check the service logs and retry."
+    assert "private transcript" not in caplog.text

@@ -29,6 +29,7 @@ def analyze_memory(store, cfg, memory_id: str, question: str,
                    project_id: str = "default") -> str:
     """Load the full transcript for `memory_id` and answer `question` about the whole
     thing. Returns the model's freeform answer string."""
+    client.configure(cfg)
     rows = store.memory_rows(memory_id, project_id)
     transcript = _transcript_text(rows)
     if not transcript:
@@ -49,7 +50,8 @@ def analyze_memory(store, cfg, memory_id: str, question: str,
         think=False,
     )
     try:
-        return json.loads(raw)["answer"]
+        answer = json.loads(raw)["answer"]
+        return answer.strip() if isinstance(answer, str) and answer.strip() else "(model returned no answer)"
     except (ValueError, KeyError, TypeError):
         # Fall back to whatever the model returned rather than crashing the CLI.
         return raw.strip() or "(model returned no answer)"
