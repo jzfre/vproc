@@ -587,10 +587,11 @@ def test_model_requests_fail_fast_at_capacity_and_release_slots():
         pending = pool.submit(client.post, "/ask", json={"question": "slow"})
         try:
             assert entered.wait(5)
-            for path, body in [("/ask", {"question": "next"}), ("/search", {"query": "next"})]:
-                rejected = client.post(path, json=body)
-                assert rejected.status_code == 503
-                assert rejected.headers["retry-after"] == "1"
+            rejected = client.post("/ask", json={"question": "next"})
+            assert rejected.status_code == 503
+            assert rejected.headers["retry-after"] == "1"
+            # A slow answer must not take search down with it.
+            assert client.post("/search", json={"query": "next"}).status_code == 200
             assert client.get("/healthz").json() == {"ok": True}
             assert client.get("/api/memories").json() == []
         finally:

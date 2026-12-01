@@ -180,3 +180,17 @@ def test_retained_keyword_match_qualifies_when_fts_is_unavailable(tmp_path, monk
     hits, score = retrieve(store, _cfg(), "ERR-4127", embed=lambda *a: [[1., 0.]])
     assert hits[0]["_keyword_match"] is True
     assert score == _cfg().sim_floor
+
+
+def test_keyword_match_uses_the_current_speaker_name_after_a_rename(tmp_path):
+    # `vproc speakers --set` updates `speaker` but leaves the ingest label in embed_text.
+    from vproc.ingest.align import make_embed_text
+    from vproc.ingest.transcribe import TranscriptSegment
+
+    text = make_embed_text("", [TranscriptSegment(615.0, 620.0, "we talked about the hiring budget",
+                                                  speaker="SPEAKER_01")])
+    store = Store(str(tmp_path / "db.lance"))
+    store.add([{**_row("chunk", [0.0, 1.0], text), "speaker": "Ada"}], embedding_model="m")
+    orthogonal = lambda *a: [[1.0, 0.0]]  # noqa: E731
+    hits, top_sim = retrieve(store, _cfg(), "Ada budget", k=2, embed=orthogonal)
+    assert hits[0]["_keyword_match"] is True and top_sim == _cfg().sim_floor

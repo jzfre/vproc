@@ -93,7 +93,7 @@ class Config:
     # changing it needs no re-ingest. Instruction-tuned embedders document one (Qwen3-Embedding:
     # "Instruct: <task>\nQuery: "). It shifts similarity values: re-check sim_floor after changing it.
     embed_query_prefix: str = ""
-    max_concurrent_queries: int = 4  # shared REST/MCP model work; excess requests fail fast
+    max_concurrent_queries: int = 4  # per kind (answers, searches), shared by REST/MCP; excess fails fast
 
     def __post_init__(self) -> None:
         for name, minimum, maximum in (("sim_floor", -1, 1), ("hhem_threshold", 0, 1)):

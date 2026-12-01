@@ -35,7 +35,9 @@ def retrieve(store, cfg, query: str, k: int = 8, where: str | None = None,
     qtokens = set(re.findall(r"\w+", query.lower()))
 
     def keyword_match(hit: dict) -> bool:
-        content = _SCAFFOLD.sub(" ", hit.get("embed_text", ""))
+        # embed_text keeps the label from ingest; a manual rename only updates `speaker`,
+        # so the name the user now sees has to count as content too.
+        content = _SCAFFOLD.sub(" ", hit.get("embed_text", "")) + " " + str(hit.get("speaker") or "")
         return bool(qtokens) and qtokens <= set(re.findall(r"\w+", content.lower()))
 
     similarity = {h["id"]: 1.0 - float(h["_distance"]) for h in vhits}
