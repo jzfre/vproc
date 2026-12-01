@@ -225,14 +225,12 @@ def _ingest_locked(video_path, cfg, store, project_id, title, mem_dir) -> int:
         # Shared frame storage may hold files referenced by another index. Only
         # remove this memory's previously indexed files, never every PNG by glob.
         previous_rows = store.memory_rows(title, project_id)
-        previous_names = {str(r["speaker"]) for r in previous_rows
-                          if r.get("speaker") and not str(r["speaker"]).startswith("SPEAKER_")}
-        if previous_names - {seg.speaker for seg in segments}:
-            # Diarization labels are not stable across runs, so old names cannot be carried over.
-            # Judged from the outcome: automatic naming that ran but resolved nobody loses them too.
-            print(f"[ingest] note: previous speaker names in '{title}' are replaced by SPEAKER_xx "
-                  f"labels; re-apply them with: vproc speakers \"{title}\" --set 'SPEAKER_XX=Name'",
-                  file=sys.stderr, flush=True)
+        # Diarization labels are not stable across runs, so old names cannot be carried over.
+        # Judged from the outcome: automatic naming that resolved nobody, or resolved a
+        # different name, loses them just as a run without naming does.
+        lost_names = sorted({str(r["speaker"]) for r in previous_rows
+                             if r.get("speaker") and not str(r["speaker"]).startswith("SPEAKER_")}
+                            - {seg.speaker for seg in segments})
         previous_frames = {
             pathlib.Path(r["frame_path"]) for r in previous_rows
             if r.get("frame_path")
@@ -243,6 +241,11 @@ def _ingest_locked(video_path, cfg, store, project_id, title, mem_dir) -> int:
             shutil.move(src, dest)
         store.replace_memory(title, project_id, rows, embedding_model=cfg.embed.model)
         _progress("index", f"{len(segments)} chunks embedded and stored", clock)
+        if lost_names:  # only once the old rows are really gone
+            print(f"[ingest] note: previous speaker names in '{title}' were not carried over: "
+                  f"{', '.join(lost_names)}. List the current labels with: vproc speakers \"{title}\" "
+                  f"and re-apply names with: vproc speakers \"{title}\" --set 'LABEL=Name'",
+                  file=sys.stderr, flush=True)
         # Old files are safe to remove only after their rows have been replaced.
         for path in [*previous_frames, pathlib.Path(mem_dir) / "speakers.json"]:
             try:

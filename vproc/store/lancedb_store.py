@@ -228,8 +228,10 @@ class Store:
 
     def update_speaker(self, memory_id: str, project_id: str | None,
                        old_speaker: str, new_speaker: str) -> int:
-        """Manual speaker rename (vproc speakers --set). embed_text keeps the old label
-        string by design — retrieval is unaffected; no re-embed. Returns rows updated so
+        """Manual speaker rename (vproc speakers --set). Only `speaker` changes: embed_text
+        keeps the old label and nothing is re-embedded or re-indexed. So full-text and vector
+        recall still work by the old label, not the new name, while the literal-match flag and
+        the similarity-floor lift in retrieve() follow the new name. Returns rows updated so
         the CLI can tell a real rename from a no-op typo."""
         with self._writer_lock:
             table = self._table()
