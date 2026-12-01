@@ -587,16 +587,48 @@ def test_model_requests_fail_fast_at_capacity_and_release_slots():
         pending = pool.submit(client.post, "/ask", json={"question": "slow"})
         try:
             assert entered.wait(5)
-            for path, body in [("/ask", {"question": "next"}), ("/search", {"query": "next"})]:
-                rejected = client.post(path, json=body)
-                assert rejected.status_code == 503
-                assert rejected.headers["retry-after"] == "1"
+            rejected = client.post("/ask", json={"question": "next"})
+            assert rejected.status_code == 503
+            assert rejected.headers["retry-after"] == "1"
+            # A slow answer must not take search down with it.
+            assert client.post("/search", json={"query": "next"}).status_code == 200
             assert client.get("/healthz").json() == {"ok": True}
             assert client.get("/api/memories").json() == []
         finally:
             release.set()
         assert pending.result(timeout=5).status_code == 500
+        # The failed answer released its slot: the next one is admitted (and fails the same way).
+        assert client.post("/ask", json={"question": "now free"}).status_code == 500
         assert client.post("/search", json={"query": "now free"}).status_code == 200
+
+
+def test_search_is_capped_separately_and_does_not_block_answers():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def slow_search(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "test never released search"
+        return []
+
+    def answer(*args, **kwargs):
+        raise RuntimeError("backend failed")
+
+    cfg = _cfg_with(_cfg(), max_concurrent_queries=1)
+    app = create_app(store=_UIStore([]), scorer=lambda *_: 1, cfg=cfg, ask=answer, search=slow_search)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(client.post, "/search", json={"query": "slow"})
+        try:
+            assert entered.wait(5)
+            rejected = client.post("/search", json={"query": "next"})
+            assert rejected.status_code == 503
+            assert rejected.headers["retry-after"] == "1"
+            assert client.post("/ask", json={"question": "still admitted"}).status_code == 500
+        finally:
+            release.set()
+        assert pending.result(timeout=5).status_code == 200
 
 
 @pytest.mark.parametrize("route", ["/api/memories", "/api/memories/m/segments", "/api/media/m"])

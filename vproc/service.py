@@ -99,20 +99,23 @@ def create_app(store=None, scorer=None, cfg=None, ask=ask_memory, search=search_
     if store is None:
         from vproc.store.lancedb_store import Store
         store = Store(cfg.index_path)
-    query_slots = BoundedSemaphore(getattr(cfg, "max_concurrent_queries", 4))
+    # Search is one embedding call plus an index lookup; answers can take minutes. Separate
+    # pools of the same size keep search usable while slow or abandoned answers hold theirs.
+    limit = getattr(cfg, "max_concurrent_queries", 4)
+    ask_slots, search_slots = BoundedSemaphore(limit), BoundedSemaphore(limit)
 
     @contextmanager
-    def query_slot():
+    def query_slot(slots):
         # Do not let minutes-long model calls occupy every shared ASGI worker.
-        # REST and MCP use this same gate. A disconnected caller still holds its
+        # REST and MCP use these same gates. A disconnected caller still holds its
         # slot until backend work finishes; freeing it early would bypass the cap.
-        if not query_slots.acquire(blocking=False):
+        if not slots.acquire(blocking=False):
             raise HTTPException(status_code=503, detail="Model request capacity reached. Retry shortly.",
                                 headers={"Retry-After": "1"})
         try:
             yield
         finally:
-            query_slots.release()
+            slots.release()
 
     verifier_state = None  # stays None with an injected scorer: nothing local to load
     ensure_verifier = None
@@ -148,7 +151,7 @@ def create_app(store=None, scorer=None, cfg=None, ask=ask_memory, search=search_
     def ask_route(q: Query):
         question = _query_text(q.question, "question")
         where = build_where(q)
-        with query_slot():
+        with query_slot(ask_slots):
             if ensure_verifier is not None:
                 # Load the gate BEFORE the (possibly minutes-long) generation: a verifier that
                 # cannot load must fail in seconds, not after every full generation.
@@ -158,7 +161,7 @@ def create_app(store=None, scorer=None, cfg=None, ask=ask_memory, search=search_
     def search_route(q: Query):
         query = _query_text(q.query if q.query is not None else q.question, "query")
         where = build_where(q)
-        with query_slot():
+        with query_slot(search_slots):
             return _backend(lambda: [e.model_dump() for e in search(store, cfg, query, where=where)])
 
     mcp_app, lifespan = _build_mcp(ask_route, search_route)

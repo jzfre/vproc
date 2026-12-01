@@ -140,7 +140,8 @@ def test_keyword_match_ignores_the_structural_markers_of_indexed_text(tmp_path):
     text = make_embed_text("", [TranscriptSegment(615.0, 620.0, "we talked about the hiring budget",
                                                   speaker="SPEAKER_01")])
     store = Store(str(tmp_path / "db.lance"))
-    store.add([_row("chunk", [0.0, 1.0], text)], embedding_model="m")
+    # As ingest stores it: the row's speaker is the label its spoken lines carry.
+    store.add([{**_row("chunk", [0.0, 1.0], text), "speaker": "SPEAKER_01"}], embedding_model="m")
     orthogonal = lambda *a: [[1.0, 0.0]]  # noqa: E731
     for query in ("screen", "spoken", "10", "15"):
         hits, top_sim = retrieve(store, _cfg(), query, k=2, embed=orthogonal)
@@ -149,7 +150,7 @@ def test_keyword_match_ignores_the_structural_markers_of_indexed_text(tmp_path):
     hits, top_sim = retrieve(store, _cfg(), "hiring budget", k=2, embed=orthogonal)
     assert hits[0]["_keyword_match"] is True and top_sim == _cfg().sim_floor
     hits, _ = retrieve(store, _cfg(), "SPEAKER_01 budget", k=2, embed=orthogonal)
-    assert hits[0]["_keyword_match"] is True              # the speaker label is real content
+    assert hits[0]["_keyword_match"] is True              # the row's speaker is real content
 
 
 def test_relevance_gate_uses_only_evidence_retained_after_fusion():
@@ -180,3 +181,34 @@ def test_retained_keyword_match_qualifies_when_fts_is_unavailable(tmp_path, monk
     hits, score = retrieve(store, _cfg(), "ERR-4127", embed=lambda *a: [[1., 0.]])
     assert hits[0]["_keyword_match"] is True
     assert score == _cfg().sim_floor
+
+
+def test_keyword_match_uses_the_current_speaker_name_after_a_rename(tmp_path):
+    # `vproc speakers --set` updates `speaker` but leaves the ingest label in embed_text.
+    from vproc.ingest.align import make_embed_text
+    from vproc.ingest.transcribe import TranscriptSegment
+
+    text = make_embed_text("", [TranscriptSegment(615.0, 620.0, "we talked about the hiring budget",
+                                                  speaker="SPEAKER_01")])
+    store = Store(str(tmp_path / "db.lance"))
+    store.add([{**_row("chunk", [0.0, 1.0], text), "speaker": "Ada"}], embedding_model="m")
+    orthogonal = lambda *a: [[1.0, 0.0]]  # noqa: E731
+    hits, top_sim = retrieve(store, _cfg(), "Ada budget", k=2, embed=orthogonal)
+    assert hits[0]["_keyword_match"] is True and top_sim == _cfg().sim_floor
+    # The label frozen in embed_text at ingest no longer counts once the row is renamed.
+    hits, top_sim = retrieve(store, _cfg(), "SPEAKER_01 budget", k=2, embed=orthogonal)
+    assert hits[0]["_keyword_match"] is False and top_sim < _cfg().sim_floor
+
+
+def test_keyword_match_ignores_the_placeholder_speaker_of_a_silent_slide(tmp_path):
+    from vproc.ingest.align import make_embed_text
+
+    row = {**_row("slide", [0.0, 1.0], make_embed_text("Roadmap Q3", [])), "said_text": "",
+           "on_screen_text": "Roadmap Q3", "speaker": "Ada"}
+    store = Store(str(tmp_path / "db.lance"))
+    store.add([row], embedding_model="m")
+    orthogonal = lambda *a: [[1.0, 0.0]]  # noqa: E731
+    hits, _ = retrieve(store, _cfg(), "Ada roadmap", k=2, embed=orthogonal)
+    assert hits[0]["_keyword_match"] is False
+    hits, _ = retrieve(store, _cfg(), "roadmap q3", k=2, embed=orthogonal)
+    assert hits[0]["_keyword_match"] is True

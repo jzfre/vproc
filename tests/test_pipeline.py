@@ -797,6 +797,62 @@ def test_reingest_says_when_it_replaces_manual_speaker_names(tmp_path, monkeypat
     assert "previous speaker names" in err and "vproc speakers" in err
 
 
+def test_reingest_says_so_when_automatic_naming_resolves_nobody(tmp_path, monkeypatch, capsys):
+    # Naming that ran but found no names produces a (non-None) empty map; the manual names
+    # are still lost, so the note must be judged from the outcome, not from "naming ran".
+    from vproc.ingest.diarize import SpeakerTurn
+
+    _patch(monkeypatch, tmp_path)
+    monkeypatch.setattr(P.D, "diarize", lambda wav, cfg: [SpeakerTurn(0.0, 30.0, "SPEAKER_00")])
+    monkeypatch.setattr(P.N, "sample_name_votes", lambda video, turns, cfg: [])
+    cfg = _cfg(tmp_path)
+    cfg.diarize_model, cfg.speaker_naming = "some/model", True
+    store = FakeStore()
+    store.rows = [{"id": "old", "memory_id": "standup", "project_id": "default",
+                   "speaker": "Ada Lovelace", "frame_path": ""}]
+    P.ingest_video("/videos/standup.mp4", cfg=cfg, store=store)
+    err = capsys.readouterr().err
+    assert "previous speaker names" in err and "Ada Lovelace" in err
+    assert "SPEAKER_xx" not in err  # it reports what was lost, not what replaced it
+
+
+def test_reingest_is_silent_when_automatic_naming_resolves_the_same_name(tmp_path, monkeypatch, capsys):
+    from vproc.ingest.diarize import SpeakerTurn
+
+    _patch(monkeypatch, tmp_path)
+    monkeypatch.setattr(P.D, "diarize", lambda wav, cfg: [SpeakerTurn(0.0, 30.0, "SPEAKER_00")])
+    monkeypatch.setattr(P.N, "sample_name_votes", lambda video, turns, cfg: [])
+    monkeypatch.setattr(P.N, "resolve_names", lambda votes: ({"SPEAKER_00": "Ada Lovelace"}, {}))
+    cfg = _cfg(tmp_path)
+    cfg.diarize_model, cfg.speaker_naming = "some/model", True
+    store = FakeStore()
+    store.rows = [{"id": "old", "memory_id": "standup", "project_id": "default",
+                   "speaker": "Ada Lovelace", "frame_path": ""}]
+    P.ingest_video("/videos/standup.mp4", cfg=cfg, store=store)
+    assert "Ada Lovelace" in {r["speaker"] for r in store.rows}
+    assert "previous speaker names" not in capsys.readouterr().err
+
+
+def test_no_speaker_note_when_the_replacement_fails(tmp_path, monkeypatch, capsys):
+    from vproc.ingest.diarize import SpeakerTurn
+
+    _patch(monkeypatch, tmp_path)
+    monkeypatch.setattr(P.D, "diarize", lambda wav, cfg: [SpeakerTurn(0.0, 30.0, "SPEAKER_00")])
+    cfg = _cfg(tmp_path)
+    cfg.diarize_model = "some/model"
+    store = FakeStore()
+    store.rows = [{"id": "old", "memory_id": "standup", "project_id": "default",
+                   "speaker": "Ada Lovelace", "frame_path": ""}]
+
+    def fail(*args, **kwargs):
+        raise ValueError("incompatible index")
+
+    monkeypatch.setattr(store, "replace_memory", fail)
+    with pytest.raises(ValueError):
+        P.ingest_video("/videos/standup.mp4", cfg=cfg, store=store)
+    assert "previous speaker names" not in capsys.readouterr().err
+
+
 def test_invalid_asr_timestamps_preserve_previous_memory_and_frames(tmp_path, monkeypatch):
     from vproc.errors import IngestError
     from vproc.ingest.transcribe import segments_from_whisper

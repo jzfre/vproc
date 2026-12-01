@@ -4,8 +4,24 @@ from vproc.llm import client
 
 
 # Scaffolding that ingest adds to indexed text ("[SCREEN]", "[SPOKEN]", "LABEL (mm:ss):"). It is
-# not meeting content, so it must not count as a literal match. The speaker label stays: it is.
+# not meeting content, so it must not count as a literal match.
 _SCAFFOLD = re.compile(r"^\[(?:SCREEN|SPOKEN)\]$|\(\d{2,}:\d{2}\):", re.M)
+# The speaker label that starts each spoken line. It is frozen at ingest, so the speaker a
+# literal match may use comes from the row's current `speaker` field instead (see _literal_text).
+_SPOKEN_LABEL = re.compile(r"^[^\n]*?\(\d{2,}:\d{2}\):", re.M)
+
+
+def _literal_text(hit: dict) -> str:
+    """What counts as the hit's literal content: on-screen text, what was said, and who the
+    row currently says said it. A manual rename updates only `speaker`, so the ingest-time
+    label inside embed_text is dropped rather than left to match the old name."""
+    screen, marker, spoken = hit.get("embed_text", "").partition("\n[SPOKEN]\n")
+    content = _SCAFFOLD.sub(" ", screen) + " " + _SPOKEN_LABEL.sub(" ", spoken) if marker \
+        else _SCAFFOLD.sub(" ", screen)
+    # A silent slide carries a placeholder speaker who said nothing; it is not content.
+    if (hit.get("said_text") or "").strip():
+        content += " " + str(hit.get("speaker") or "")
+    return content
 
 
 def rrf(rankings: list[list[str]], k: int = 60) -> dict[str, float]:
@@ -35,8 +51,7 @@ def retrieve(store, cfg, query: str, k: int = 8, where: str | None = None,
     qtokens = set(re.findall(r"\w+", query.lower()))
 
     def keyword_match(hit: dict) -> bool:
-        content = _SCAFFOLD.sub(" ", hit.get("embed_text", ""))
-        return bool(qtokens) and qtokens <= set(re.findall(r"\w+", content.lower()))
+        return bool(qtokens) and qtokens <= set(re.findall(r"\w+", _literal_text(hit).lower()))
 
     similarity = {h["id"]: 1.0 - float(h["_distance"]) for h in vhits}
     by_id = {h["id"]: h for h in (vhits + fhits)}
