@@ -6,18 +6,21 @@ from vproc.llm import client
 # Scaffolding that ingest adds to indexed text ("[SCREEN]", "[SPOKEN]", "LABEL (mm:ss):"). It is
 # not meeting content, so it must not count as a literal match.
 _SCAFFOLD = re.compile(r"^\[(?:SCREEN|SPOKEN)\]$|\(\d{2,}:\d{2}\):", re.M)
-# The speaker label that starts each spoken line. It is frozen at ingest, so the speaker a
-# literal match may use comes from the row's current `speaker` field instead (see _literal_text).
+# The speaker label that starts each spoken line. A rename made by an older version left it
+# unchanged, so the speaker a literal match may use comes from the row's current `speaker`
+# field instead (see _literal_text).
 _SPOKEN_LABEL = re.compile(r"^[^\n]*?\(\d{2,}:\d{2}\):", re.M)
 
 
 def _literal_text(hit: dict) -> str:
     """What counts as the hit's literal content: on-screen text, what was said, and who the
-    row currently says said it. A manual rename updates only `speaker`, so the ingest-time
-    label inside embed_text is dropped rather than left to match the old name."""
-    screen, marker, spoken = hit.get("embed_text", "").partition("\n[SPOKEN]\n")
-    content = _SCAFFOLD.sub(" ", screen) + " " + _SPOKEN_LABEL.sub(" ", spoken) if marker \
-        else _SCAFFOLD.sub(" ", screen)
+    row currently says said it. Renames made by older versions updated only `speaker`, so
+    the label inside embed_text is dropped rather than left to match an old name."""
+    # The last marker: OCR of a shared screen can itself contain a "[SPOKEN]" line.
+    screen, marker, spoken = hit.get("embed_text", "").rpartition("\n[SPOKEN]\n")
+    if not marker:  # rpartition puts unmarked text last; it is all on-screen content
+        screen, spoken = spoken, ""
+    content = _SCAFFOLD.sub(" ", screen) + " " + _SPOKEN_LABEL.sub(" ", spoken)
     # A silent slide carries a placeholder speaker who said nothing; it is not content.
     if (hit.get("said_text") or "").strip():
         content += " " + str(hit.get("speaker") or "")

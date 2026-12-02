@@ -6,6 +6,10 @@ def _row(id, project, vec, text="x"):
             "start_ts": 0.0, "end_ts": 1.0, "said_text": text, "on_screen_text": "",
             "embed_text": text, "source_video": "/v.mp4", "frame_path": "", "vector": vec}
 
+def _embed(texts):
+    return [[1.0, 0.0] for _ in texts]
+
+
 def test_vector_search_orders_by_similarity(tmp_path):
     store = Store(str(tmp_path / "db.lance"))
     store.add([_row("near", "p", [1.0, 0.0]), _row("far", "p", [0.0, 1.0])])
@@ -116,7 +120,8 @@ def test_delete_memory_empty_keep_ids_deletes_all(tmp_path):
 
 def test_update_speaker_on_empty_store_returns_zero(tmp_path):
     store = Store(str(tmp_path / "db.lance"))
-    assert store.update_speaker("m1", "default", "SPEAKER_00", "X") == 0  # no table yet, no raise
+    assert store.update_speaker("m1", "default", "SPEAKER_00", "X", embed=_embed,
+                                embedding_model="model-a") == 0  # no table yet, no raise
 
 
 def test_update_speaker_renames_only_matching_rows(tmp_path):
@@ -131,12 +136,14 @@ def test_update_speaker_renames_only_matching_rows(tmp_path):
         {"id": "c", "memory_id": "m2", "project_id": "default", "speaker": "SPEAKER_02",
          "start_ts": 0.0, "end_ts": 1.0, "said_text": "z", "on_screen_text": "",
          "embed_text": "z", "source_video": "v", "frame_path": "", "vector": [1.0, 1.0]},
-    ])
-    n = store.update_speaker("m1", "default", "SPEAKER_02", "PATINO, DANIEL")
+    ], embedding_model="model-a")
+    n = store.update_speaker("m1", "default", "SPEAKER_02", "PATINO, DANIEL", embed=_embed,
+                             embedding_model="model-a")
     assert n == 1  # only row "a" matched (memory_id + speaker + project_id)
     rows = {r["id"]: r["speaker"] for r in store._table().to_arrow().to_pylist()}
     assert rows == {"a": "PATINO, DANIEL", "b": "SPEAKER_01", "c": "SPEAKER_02"}
-    assert store.update_speaker("m1", "default", "SPEAKER_02", "X") == 0  # no longer present
+    assert store.update_speaker("m1", "default", "SPEAKER_02", "X", embed=_embed,
+                                embedding_model="model-a") == 0  # no longer present
 
 def test_memory_rows_filters_and_strips_vector(tmp_path):
     store = Store(str(tmp_path / "db"))
@@ -341,7 +348,8 @@ def test_all_store_mutations_respect_another_writer(tmp_path, operation):
         "add": lambda: contender.add([_row("new", "p", [1.0, 0.0])], embedding_model="model-a"),
         "replace": lambda: contender.replace_memory("m", "p", [_row("new", "p", [1.0, 0.0])], "model-a"),
         "delete": lambda: contender.delete_memory("m", "p"),
-        "rename": lambda: contender.update_speaker("m", "p", "SPEAKER_0", "Renamed"),
+        "rename": lambda: contender.update_speaker("m", "p", "SPEAKER_0", "Renamed", embed=_embed,
+                                                   embedding_model="model-a"),
     }
     before = owner._table().version
     with owner.write_lock():
@@ -458,24 +466,134 @@ def test_query_normalization_works_with_existing_unnormalized_vectors(tmp_path):
     assert store._table().version == before  # reads do not migrate existing indexes
 
 
-def test_speaker_update_fallback_counts_all_rows_without_loading_vectors(tmp_path, monkeypatch):
-    from lancedb.table import LanceTable
+def _spoken_row(id, speaker, embed_text, vec=(1.0, 0.0)):
+    return {**_row(id, "p", list(vec), "hello"), "speaker": speaker, "embed_text": embed_text}
+
+
+def test_rename_makes_the_new_name_searchable_and_reembeds(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    store.add([
+        _spoken_row("a", "SPEAKER_02", "[SCREEN]\nSPEAKER_02 slide\n[SPOKEN]\n"
+                                       "SPEAKER_02 (00:05): hello\nSPEAKER_02 (01:10): again"),
+        _spoken_row("b", "SPEAKER_01", "[SCREEN]\n\n[SPOKEN]\nSPEAKER_01 (00:09): SPEAKER_02 (00:05): quoted"),
+    ], embedding_model="model-a")
+    seen = []
+
+    def embed(texts):
+        seen.extend(texts)
+        return [[0.0, 2.0] for _ in texts]
+
+    assert store.update_speaker("m", "p", "SPEAKER_02", "Daniela", embed=embed,
+                                embedding_model="model-a") == 1
+    rows = {row["id"]: row for row in store.all_rows()}
+    assert rows["a"]["speaker"] == "Daniela"
+    # Only the line labels change: on-screen text keeps what the slide showed.
+    assert rows["a"]["embed_text"] == ("[SCREEN]\nSPEAKER_02 slide\n[SPOKEN]\n"
+                                       "Daniela (00:05): hello\nDaniela (01:10): again")
+    assert seen == [rows["a"]["embed_text"]]
+    vectors = {row["id"]: row["vector"] for row in store._table().to_arrow().to_pylist()}
+    assert vectors["a"] == pytest.approx([0.0, 1.0])  # replaced and normalized
+    # Another speaker's row is untouched, including a quoted label inside its words.
+    assert rows["b"]["embed_text"].endswith("SPEAKER_01 (00:09): SPEAKER_02 (00:05): quoted")
+    assert vectors["b"] == pytest.approx([1.0, 0.0])
+    assert [hit["id"] for hit in store.fts_search("Daniela", 5)] == ["a"]
+    assert store.vector_search([0.0, 1.0], 1, embedding_model="model-a")[0]["id"] == "a"
+
+
+def test_rename_rewrites_labels_left_by_an_older_rename(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    # An older version renamed SPEAKER_02 to Bob in `speaker` only.
+    store.add([_spoken_row("a", "Bob", "[SCREEN]\n\n[SPOKEN]\nSPEAKER_02 (00:05): hello")],
+              embedding_model="model-a")
+    assert store.update_speaker("m", "p", "Bob", "Robert", embed=_embed, embedding_model="model-a",
+                                labels=("SPEAKER_02",)) == 1
+    assert store.all_rows()[0]["embed_text"].endswith("Robert (00:05): hello")
+
+
+@pytest.mark.parametrize("embed", [
+    lambda texts: (_ for _ in ()).throw(RuntimeError("backend down")),
+    lambda texts: [],
+    lambda texts: [[1.0, 0.0, 0.0] for _ in texts],
+])
+def test_rename_changes_nothing_when_embedding_fails(tmp_path, embed):
+    from vproc.errors import IndexCompatibilityError
 
     store = Store(str(tmp_path / "db"))
+    store.add([_spoken_row("a", "SPEAKER_0", "[SCREEN]\n\n[SPOKEN]\nSPEAKER_0 (00:05): hello")],
+              embedding_model="model-a")
+    before = store._table().version
+    with pytest.raises((RuntimeError, ValueError, IndexCompatibilityError)):
+        store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=embed, embedding_model="model-a")
+    assert store._table().version == before
+    assert store.all_rows()[0]["speaker"] == "SPEAKER_0"
+
+
+def test_rename_refuses_another_embedding_model_before_embedding(tmp_path):
+    from vproc.errors import IndexCompatibilityError
+
+    store = Store(str(tmp_path / "db"))
+    store.add([_row("a", "p", [1.0, 0.0])], embedding_model="model-a")
+
+    def embed(texts):
+        raise AssertionError("must not embed with a model the index was not built with")
+
+    with pytest.raises(IndexCompatibilityError):
+        store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=embed, embedding_model="model-b")
+
+
+def test_rename_refuses_an_id_shared_with_a_row_outside_the_rename(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    other = {**_row("x", "p", [0.0, 1.0], "theirs"), "memory_id": "m2", "speaker": "SPEAKER_9"}
+    store.add([_row("x", "p", [1.0, 0.0], "mine"), other], embedding_model="model-a")
+    before = store._table().version
+    with pytest.raises(ValueError, match="not unique"):
+        store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=_embed, embedding_model="model-a")
+    assert store._table().version == before
+    assert sorted(row["said_text"] for row in store.all_rows()) == ["mine", "theirs"]
+
+
+def test_rename_on_a_legacy_index_relabels_without_embedding(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    store.add([_spoken_row("a", "SPEAKER_0", "[SCREEN]\n\n[SPOKEN]\nSPEAKER_0 (00:05): hello", (3.0, 4.0))])
+
+    def embed(texts):
+        raise AssertionError("a legacy index has no model to embed with")
+
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=embed, embedding_model="any") == 1
+    row = store._table().to_arrow().to_pylist()[0]
+    assert row["speaker"] == "Ada" and row["embed_text"].endswith("Ada (00:05): hello")
+    assert row["vector"] == pytest.approx([0.6, 0.8])  # as stored by add
+    assert [hit["id"] for hit in store.fts_search("Ada", 5)] == ["a"]
+
+
+def test_rename_leaves_silent_slides_with_their_placeholder_label(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    slide = {**_row("slide", "p", [0.0, 1.0], ""), "embed_text": "[SCREEN]\nAgenda\n[SPOKEN]\n"}
+    store.add([_row("talk", "p", [1.0, 0.0], "hello"), slide], embedding_model="model-a")
+    seen = []
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Ada", embedding_model="model-a",
+                                embed=lambda texts: seen.extend(texts) or _embed(texts)) == 1
+    assert {row["id"]: row["speaker"] for row in store.all_rows()} == {"talk": "Ada", "slide": "SPEAKER_0"}
+    assert len(seen) == 1
+    # Only slides left under the label: nothing to rename.
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Bo", embed=_embed, embedding_model="model-a") == 0
+
+
+def test_relabel_only_touches_the_trailing_spoken_section():
+    from vproc.store.lancedb_store import relabel_spoken
+
+    text = "[SCREEN]\nAgenda\n[SPOKEN]\nSPEAKER_02 (00:05): slide text\n[SPOKEN]\nSPEAKER_02 (00:09): hi"
+    assert relabel_spoken(text, {"SPEAKER_02"}, "Daniela") == (
+        "[SCREEN]\nAgenda\n[SPOKEN]\nSPEAKER_02 (00:05): slide text\n[SPOKEN]\nDaniela (00:09): hi")
+    assert relabel_spoken("no markers", {"SPEAKER_02"}, "Daniela") == "no markers"
+
+
+def test_rename_updates_every_row_of_a_large_memory(tmp_path):
+    store = Store(str(tmp_path / "db"))
     store.add([_row(str(i), "p", [1., 0.]) for i in range(25)], embedding_model="m")
-    original = LanceTable.update
-
-    def update_without_result(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        return None  # supported older Lance versions provide no rows_updated
-
-    monkeypatch.setattr(LanceTable, "update", update_without_result)
-    def no_scan(*args, **kwargs):
-        raise AssertionError("A rename must count rows without materializing embeddings")
-    with monkeypatch.context() as patch:
-        patch.setattr(LanceTable, "search", no_scan)
-        assert store.update_speaker("m", "p", "SPEAKER_0", "Ada") == 25
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=_embed, embedding_model="m") == 25
     assert {r["speaker"] for r in store.memory_rows("m", "p")} == {"Ada"}
+    assert len(store.all_rows()) == 25
 
 
 def test_memory_summaries_stream_projected_metadata_and_scope_to_project(tmp_path, monkeypatch):
