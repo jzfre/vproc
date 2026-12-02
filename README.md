@@ -282,7 +282,9 @@ The CLI commands are `ingest`, `serve`, `analyze`, `speakers`, and `doctor`;
 ask/search are HTTP endpoints (`POST /ask`, `POST /search`; the running service
 describes itself at `/docs` and `/openapi.json`) exposed through the UI.
 `vproc speakers "<memory>"` lists each speaker label with talk time and sample
-quotes, so you can tell who `SPEAKER_01` is and rename them with `--set`. The source release also includes
+quotes, so you can tell who `SPEAKER_01` is and rename them with `--set`. A rename
+re-embeds that speaker's chunks so search finds them by the new name; it needs the
+embedding backend and changes nothing if that fails. The source release also includes
 Bash helpers for macOS/Linux:
 
 ```sh

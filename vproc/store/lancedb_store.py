@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 from numbers import Real
 
 import lancedb
@@ -17,6 +18,21 @@ _REBUILD_GUIDANCE = "Set VPROC_INDEX_PATH to a new directory and re-ingest with 
 
 def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+_SPOKEN_MARKER = "\n[SPOKEN]\n"
+_SPOKEN_LINE = re.compile(r"^([^\n]*?)( \(\d{2,}:\d{2}\):)", re.M)
+
+
+def relabel_spoken(embed_text: str, stale: set[str], new: str) -> str:
+    """Replace the speaker label that starts each spoken line ("LABEL (mm:ss): ...") when it
+    is one of `stale`. On-screen text and the words themselves are left alone."""
+    screen, marker, spoken = embed_text.partition(_SPOKEN_MARKER)
+    if not marker:
+        return embed_text
+    spoken = _SPOKEN_LINE.sub(
+        lambda match: (new if match[1] in stale else match[1]) + match[2], spoken)
+    return screen + marker + spoken
 
 
 def _unit_vector(vector) -> list[float]:
@@ -227,28 +243,43 @@ class Store:
             table.delete(cond)
 
     def update_speaker(self, memory_id: str, project_id: str | None,
-                       old_speaker: str, new_speaker: str) -> int:
-        """Manual speaker rename (vproc speakers --set). Only `speaker` changes: embed_text
-        keeps the old label and nothing is re-embedded or re-indexed. So full-text and vector
-        recall still work by the old label, not the new name, while the literal-match flag and
-        the similarity-floor lift in retrieve() follow the new name. Returns rows updated so
-        the CLI can tell a real rename from a no-op typo."""
+                       old_speaker: str, new_speaker: str, *,
+                       embed, embedding_model: str, labels: tuple[str, ...] = ()) -> int:
+        """Manual speaker rename (vproc speakers --set), searchable by the new name.
+
+        The label is stored twice: in `speaker` and inside `embed_text`, which is what
+        full-text and vector search read. So the spoken lines are relabelled, the rows are
+        re-embedded with `embed` (texts -> vectors) and the full-text index is rebuilt.
+        `labels` are earlier labels of the same speaker that older renames left in the text.
+        Embedding happens before any write, so a failing backend changes nothing.
+        Returns rows updated so the CLI can tell a real rename from a no-op typo."""
         with self._writer_lock:
             table = self._table()
             if table is None:
                 return 0
-            safe = memory_id.replace("'", "''")  # escape for the SQL-style filter
-            safe_speaker = old_speaker.replace("'", "''")
-            where = f"memory_id = '{safe}' AND speaker = '{safe_speaker}'"
+            where = f"memory_id = {_literal(memory_id)} AND speaker = {_literal(old_speaker)}"
             if project_id is not None:
-                safe_proj = project_id.replace("'", "''")
-                where += f" AND project_id = '{safe_proj}'"
-            # Pre-query so a lancedb without UpdateResult.rows_updated can still report a count —
-            # querying by old_speaker after the update would find nothing (already renamed).
-            pending = table.count_rows(where)
-            result = table.update(where=where, values={"speaker": new_speaker})
-            rows_updated = getattr(result, "rows_updated", None)
-            return rows_updated if rows_updated is not None else pending
+                where += f" AND project_id = {_literal(project_id)}"
+            if not table.count_rows(where):
+                return 0
+            self._validate_embedding_model(table, embedding_model)
+            # The old vectors are replaced, so they are never loaded.
+            columns = [name for name in table.schema.names if name != "vector"]
+            rows = table.search().where(where).select(columns).limit(None).to_list()
+            if len({row["id"] for row in rows}) != len(rows):
+                raise ValueError("Cannot rename: this memory has duplicate row ids; re-ingest it")
+            stale = {old_speaker, *labels}
+            for row in rows:
+                row["speaker"] = new_speaker
+                row["embed_text"] = relabel_spoken(row["embed_text"], stale, new_speaker)
+            vectors = embed([row["embed_text"] for row in rows])
+            if len(vectors) != len(rows):
+                raise ValueError(f"Expected {len(rows)} embeddings, received {len(vectors)}")
+            rows = _normalized_rows([{**row, "vector": vector} for row, vector in zip(rows, vectors)])
+            self._validate_embedding_model(table, embedding_model, len(rows[0]["vector"]))
+            table.merge_insert("id").when_matched_update_all().execute(rows)
+            self._rebuild_fts(table)
+            return len(rows)
 
     def vector_search(self, vector, k: int, where: str | None = None,
                       *, embedding_model: str | None = None) -> list[dict]:

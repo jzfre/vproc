@@ -56,6 +56,8 @@ def _speakers(args: list[str]) -> None:
         old, new = old.strip(), new.strip()
         if not old or not new:
             raise ValueError("usage: vproc speakers <memory> --set 'SPEAKER_XX=Name'")
+        from vproc.llm import client as llm_client  # lazy: loads the client library
+
         store = _store_for(cfg)
         with store.write_lock(), IndexWriteLock(cfg.frames_dir, name=".vproc-frames.lock"):
             mem_dir = memory_directory(cfg.frames_dir, "default", memory)
@@ -63,7 +65,12 @@ def _speakers(args: list[str]) -> None:
                 m = N.load_speaker_map(mem_dir)
             except FileNotFoundError:
                 m = {"mapping": {}, "suggestions": {}, "votes": []}
-            n = store.update_speaker(memory, "default", old, new)
+            # Earlier labels of this speaker: a rename made before the text was relabelled
+            # left them in the indexed text, so they are rewritten too.
+            earlier = tuple(label for label, name in m["mapping"].items() if name == old)
+            n = store.update_speaker(
+                memory, "default", old, new, labels=earlier, embedding_model=cfg.embed.model,
+                embed=lambda texts: llm_client.embed_texts(cfg.embed.base_url, cfg.embed.model, texts))
             if n == 0:
                 print(f"warning: no rows matched {old}", file=sys.stderr)
                 sys.exit(1)
