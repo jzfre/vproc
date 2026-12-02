@@ -541,6 +541,53 @@ def test_rename_refuses_another_embedding_model_before_embedding(tmp_path):
         store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=embed, embedding_model="model-b")
 
 
+def test_rename_refuses_an_id_shared_with_a_row_outside_the_rename(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    other = {**_row("x", "p", [0.0, 1.0], "theirs"), "memory_id": "m2", "speaker": "SPEAKER_9"}
+    store.add([_row("x", "p", [1.0, 0.0], "mine"), other], embedding_model="model-a")
+    before = store._table().version
+    with pytest.raises(ValueError, match="not unique"):
+        store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=_embed, embedding_model="model-a")
+    assert store._table().version == before
+    assert sorted(row["said_text"] for row in store.all_rows()) == ["mine", "theirs"]
+
+
+def test_rename_on_a_legacy_index_relabels_without_embedding(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    store.add([_spoken_row("a", "SPEAKER_0", "[SCREEN]\n\n[SPOKEN]\nSPEAKER_0 (00:05): hello", (3.0, 4.0))])
+
+    def embed(texts):
+        raise AssertionError("a legacy index has no model to embed with")
+
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Ada", embed=embed, embedding_model="any") == 1
+    row = store._table().to_arrow().to_pylist()[0]
+    assert row["speaker"] == "Ada" and row["embed_text"].endswith("Ada (00:05): hello")
+    assert row["vector"] == pytest.approx([0.6, 0.8])  # as stored by add
+    assert [hit["id"] for hit in store.fts_search("Ada", 5)] == ["a"]
+
+
+def test_rename_leaves_silent_slides_with_their_placeholder_label(tmp_path):
+    store = Store(str(tmp_path / "db"))
+    slide = {**_row("slide", "p", [0.0, 1.0], ""), "embed_text": "[SCREEN]\nAgenda\n[SPOKEN]\n"}
+    store.add([_row("talk", "p", [1.0, 0.0], "hello"), slide], embedding_model="model-a")
+    seen = []
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Ada", embedding_model="model-a",
+                                embed=lambda texts: seen.extend(texts) or _embed(texts)) == 1
+    assert {row["id"]: row["speaker"] for row in store.all_rows()} == {"talk": "Ada", "slide": "SPEAKER_0"}
+    assert len(seen) == 1
+    # Only slides left under the label: nothing to rename.
+    assert store.update_speaker("m", "p", "SPEAKER_0", "Bo", embed=_embed, embedding_model="model-a") == 0
+
+
+def test_relabel_only_touches_the_trailing_spoken_section():
+    from vproc.store.lancedb_store import relabel_spoken
+
+    text = "[SCREEN]\nAgenda\n[SPOKEN]\nSPEAKER_02 (00:05): slide text\n[SPOKEN]\nSPEAKER_02 (00:09): hi"
+    assert relabel_spoken(text, {"SPEAKER_02"}, "Daniela") == (
+        "[SCREEN]\nAgenda\n[SPOKEN]\nSPEAKER_02 (00:05): slide text\n[SPOKEN]\nDaniela (00:09): hi")
+    assert relabel_spoken("no markers", {"SPEAKER_02"}, "Daniela") == "no markers"
+
+
 def test_rename_updates_every_row_of_a_large_memory(tmp_path):
     store = Store(str(tmp_path / "db"))
     store.add([_row(str(i), "p", [1., 0.]) for i in range(25)], embedding_model="m")

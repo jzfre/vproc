@@ -65,11 +65,16 @@ def _speakers(args: list[str]) -> None:
                 m = N.load_speaker_map(mem_dir)
             except FileNotFoundError:
                 m = {"mapping": {}, "suggestions": {}, "votes": []}
-            # Earlier labels of this speaker: a rename made before the text was relabelled
-            # left them in the indexed text, so they are rewritten too.
-            earlier = tuple(label for label, name in m["mapping"].items() if name == old)
+            # Earlier labels of this speaker, followed back through every recorded rename:
+            # renames made before the text was relabelled left them in the indexed text.
+            earlier: set[str] = set()
+            found = {old}
+            while found:
+                found = {label for label, name in m["mapping"].items() if name in found} - earlier - {old}
+                earlier |= found
+            llm_client.configure(cfg)  # registers the embedding server's API key
             n = store.update_speaker(
-                memory, "default", old, new, labels=earlier, embedding_model=cfg.embed.model,
+                memory, "default", old, new, labels=tuple(sorted(earlier)), embedding_model=cfg.embed.model,
                 embed=lambda texts: llm_client.embed_texts(cfg.embed.base_url, cfg.embed.model, texts))
             if n == 0:
                 print(f"warning: no rows matched {old}", file=sys.stderr)

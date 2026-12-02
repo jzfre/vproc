@@ -60,12 +60,13 @@ def test_speakers_set_updates_store_and_map(tmp_path, monkeypatch, capsys):
     assert fake.labels == ()
 
 
-def test_speakers_set_reembeds_with_the_configured_model_and_passes_earlier_labels(tmp_path, monkeypatch):
+def test_speakers_set_reembeds_with_the_configured_model_and_key(tmp_path, monkeypatch):
     from vproc.llm import client
 
     _mem_dir, fake = _setup(tmp_path, monkeypatch)
     monkeypatch.setenv("VPROC_EMBED_MODEL", "embedder")
-    calls = []
+    calls, configured = [], []
+    monkeypatch.setattr(client, "configure", configured.append)
     monkeypatch.setattr(client, "embed_texts",
                         lambda base_url, model, texts: calls.append((model, texts)) or [[1.0]])
     monkeypatch.setattr("sys.argv", ["vproc", "speakers", "standup", "--set", "Repan, Jozef=Jozef"])
@@ -73,7 +74,18 @@ def test_speakers_set_reembeds_with_the_configured_model_and_passes_earlier_labe
     # SPEAKER_00 was named "Repan, Jozef" earlier; text an older rename left behind is rewritten.
     assert fake.labels == ("SPEAKER_00",)
     assert fake.embedding_model == "embedder"
+    assert len(configured) == 1  # without it a keyed embedding server answers 401
     assert fake.embed(["text"]) == [[1.0]] and calls == [("embedder", ["text"])]
+
+
+def test_speakers_set_follows_every_earlier_rename(tmp_path, monkeypatch):
+    mem_dir, fake = _setup(tmp_path, monkeypatch)
+    N.save_speaker_map(mem_dir, {"mapping": {"SPEAKER_02": "Bob", "Bob": "Robert", "SPEAKER_01": "Eve",
+                                             "Robert": "Robert"},
+                                 "suggestions": {}, "votes": []})
+    monkeypatch.setattr("sys.argv", ["vproc", "speakers", "standup", "--set", "Robert=Rob"])
+    cli.main()
+    assert fake.labels == ("Bob", "SPEAKER_02")
 
 
 def test_speakers_set_zero_matches_warns(tmp_path, monkeypatch, capsys):
